@@ -70,6 +70,13 @@ SEC requires every automated request to identify you with a name and email. Set 
 export SEC_USER_AGENT="Your Name your.email@example.com"
 ```
 
+## Windows: double-click to run
+
+1. Install Python 3.10+ from python.org/downloads. On the first installer screen, tick **"Add python.exe to PATH"**.
+2. Download this repository as a ZIP and unzip it.
+3. Double-click **`Start Document Puller.bat`**. The first run installs everything (a few minutes, needs internet). Later runs start straight away.
+4. A browser tab opens with the form. Keep the black window open while you use it. Closing it stops the tool.
+
 ## Web page (no command line)
 
 ```bash
