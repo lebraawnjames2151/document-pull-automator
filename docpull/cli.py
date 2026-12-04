@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from .edgar import AmbiguousCompany, Company, EdgarClient, EdgarError, resolve_company
-from .pipeline import DEFAULT_FORMS, execute, plan_documents
+from .pipeline import DEFAULT_FORMS, NOT_IN_FOLDER, execute, new_tasks, plan_documents
 from .render import Renderer
 
 
@@ -81,6 +81,12 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             root = execute(plan, renderer, args.out)
             failed = sum(t.status.startswith("failed") for t in plan.tasks)
+            new = new_tasks(plan)
+            gone = sum(t.status == NOT_IN_FOLDER for t in plan.tasks)
+            print(f"  {len(new)} new, {len(plan.tasks) - len(new) - failed - gone} already in the folder"
+                  + (f", {gone} pulled before but no longer in the folder (not downloaded again)" if gone else ""))
+            for t in new:
+                print(f"    + {t.category}/{t.path.name}")
             print(f"  saved to {root}" + (f" ({failed} failed, see index.csv)" if failed else ""))
             if failed:
                 status = 1

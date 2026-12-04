@@ -75,6 +75,9 @@
       <option value="10">10 years</option>
     </select>
 
+    <label for="folder">Save into folder <span class="hint">Optional. Full path of a folder on this computer, e.g. C:\Filings. Only documents not already in it are downloaded. Leave blank to get a zip of everything.</span></label>
+    <input type="text" id="folder" placeholder="C:\Filings" autocomplete="off">
+
     <div class="row">
       <label class="check"><input type="checkbox" id="debt" checked> Indentures &amp; credit agreements</label>
       <label class="check"><input type="checkbox" id="earnings" checked> Earnings releases</label>
@@ -113,6 +116,7 @@ fetch("/api/config").then(r => r.json()).then(c => {
   $("ua-wrap").classList.toggle("hidden", !needsUA);
   $("ua").value = storeGet("docpull-ua");
 });
+$("folder").value = storeGet("docpull-folder");
 
 $("form").addEventListener("submit", e => { e.preventDefault(); start(); });
 
@@ -121,8 +125,9 @@ async function start() {
   const body = {
     company: $("company").value.trim(), site: $("site").value.trim(),
     years: Number($("years").value), debt: $("debt").checked, earnings: $("earnings").checked,
-    user_agent: $("ua").value.trim(),
+    user_agent: $("ua").value.trim(), folder: $("folder").value.trim(),
   };
+  storeSet("docpull-folder", body.folder);
   if (needsUA) storeSet("docpull-ua", body.user_agent);
   const r = await fetch("/api/run", {method: "POST", headers: {"Content-Type": "application/json"},
                                      body: JSON.stringify(body)});
@@ -165,8 +170,15 @@ async function poll(id, since) {
 
 function showResults(id, r) {
   const total = r.counts.reduce((a, [, n]) => a + n, 0);
-  let h = `<h2>${esc(r.company)}</h2><p>${total} documents found.</p>`;
-  h += `<div class="actions" style="margin-top:4px"><a href="/api/download/${id}"><button type="button">Download zip</button></a></div>`;
+  let h = `<h2>${esc(r.company)}</h2><p>${total} documents found. <b>${r.new.length} new</b>, ${r.already} already in the folder.</p>`;
+  if (r.saved_to) h += `<p>Saved to <code>${esc(r.saved_to)}</code>. New files are listed in new_documents.csv there.</p>`;
+  else h += `<div class="actions" style="margin-top:4px"><a href="/api/download/${id}"><button type="button">Download zip</button></a></div>`;
+  if (r.not_in_folder) h += `<div class="msg warn">${r.not_in_folder} documents pulled before are no longer in the folder and were not downloaded again. They are marked in index.csv.</div>`;
+  if (r.new.length) {
+    h += `<h2>New documents</h2><table><tr><th>Folder</th><th>File</th></tr>` +
+         r.new.map(([k, f]) => `<tr><td>${esc(k)}</td><td>${esc(f)}</td></tr>`).join("") + `</table>`;
+  }
+  if (r.counts.length) h += `<h2>All documents</h2>`;
   if (r.counts.length) {
     h += `<table><tr><th>Folder</th><th class="n">Files</th></tr>` +
          r.counts.map(([k, n]) => `<tr><td>${esc(k)}</td><td class="n">${n}</td></tr>`).join("") + `</table>`;

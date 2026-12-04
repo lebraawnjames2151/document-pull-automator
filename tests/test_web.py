@@ -46,3 +46,12 @@ def test_unknown_job_is_404(server):
     with pytest.raises(urllib.error.HTTPError) as e:
         urllib.request.urlopen(server + "/api/status/nope")
     assert e.value.code == 404
+
+
+@pytest.mark.parametrize("folder, error", [
+    ("relative/path", "Enter the folder's full path, e.g. C:\\Filings."),
+    ("/no/such/folder", "Folder not found: /no/such/folder"),
+])
+def test_run_folder_validation(server, folder, error):
+    body = {"company": "CVNA", "user_agent": "a b@c.com", "folder": folder}
+    assert post(server, body) == (400, {"error": error})

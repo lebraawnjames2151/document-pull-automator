@@ -40,6 +40,7 @@ class Task:
     path: Path | None = None
     doc_date: date | None = None  # agreement date, for debt documents
     source: str = "EDGAR"
+    first_pulled: str = ""  # ISO date this document was first downloaded into the folder
 
 
 @dataclass
@@ -385,10 +386,96 @@ def _debt_task(label: str, url: str, exhibit_no: str, desc: str, source: Filing,
     return task
 
 
-def execute(plan: Plan, renderer: Renderer, out_dir: Path, log: Callable[[str], None] = print) -> Path:
-    root = out_dir / cls.safe_filename(plan.company.folder_name)
+INDEX_COLUMNS = ["category", "file", "source", "form", "filing_date", "period", "description", "source_url",
+                 "status", "first_pulled"]
+NEW_DOCS_COLUMNS = ["category", "file", "form", "filing_date", "description", "source_url"]
+NOT_IN_FOLDER = "pulled before, not in folder"
+
+
+class FolderError(Exception):
+    """The folder given for a pull cannot be used for this company."""
+
+
+def company_root(folder: Path, company: Company) -> Path:
+    """Where a company's documents go when the user names a folder.
+
+    A folder that already holds an index.csv is the company folder itself (e.g. an earlier
+    pull, unzipped). Otherwise the company folder is created, or reused, inside it, so one
+    folder can hold many companies."""
+    if (folder / "index.csv").is_file():
+        root = folder
+    else:
+        root = folder / cls.safe_filename(company.folder_name)
+    rows = read_index(root)
+    edgar = [r["source_url"] for r in rows if r.get("source") == "EDGAR" and r.get("source_url")]
+    if company.cik and edgar and not any(f"/data/{company.cik}/" in cls.normalize_url(u) for u in edgar):
+        raise FolderError(f"{root} holds another company's documents (none of its EDGAR files are "
+                          f"{company.name}'s). Pick that company's own folder.")
+    return root
+
+
+def read_index(root: Path) -> list[dict]:
+    path = root / "index.csv"
+    if not path.is_file():
+        return []
+    with open(path, newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def _was_pulled(row: dict) -> bool:
+    return bool(row.get("file")) and not row.get("status", "").startswith("failed")
+
+
+def execute(plan: Plan, renderer: Renderer, out_dir: Path | None = None, log: Callable[[str], None] = print,
+            root: Path | None = None) -> Path:
+    """Download the plan into `root` (default out_dir/<company>).
+
+    Documents already in the folder's index.csv are matched by source URL and not downloaded
+    again, even if the file was renamed or moved within the folder. A document whose file was
+    deleted is not downloaded again either (status NOT_IN_FOLDER). Only documents not in the
+    index are downloaded; they are listed in new_documents.csv."""
+    root = root or out_dir / cls.safe_filename(plan.company.folder_name)
+    previous = read_index(root)
+    pulled = {cls.normalize_url(r["source_url"]): r for r in previous if r.get("source_url") and _was_pulled(r)}
+    by_name: dict[str, list[Path]] | None = None
+
+    def locate(rel: str) -> Path | None:
+        nonlocal by_name
+        path = root / rel
+        if path.is_file():
+            return path
+        if by_name is None:  # file was moved: look for it by name anywhere in the folder
+            by_name = {}
+            for f in root.rglob("*"):
+                if f.is_file():
+                    by_name.setdefault(f.name, []).append(f)
+        hits = by_name.get(Path(rel).name, [])
+        return hits[0] if len(hits) == 1 else None
+
     used: set[Path] = set()
-    for i, t in enumerate(plan.tasks, 1):
+    todo: list[Task] = []
+    for t in plan.tasks:
+        row = pulled.get(t.url)
+        if row is None:
+            todo.append(t)
+            continue
+        found = locate(row["file"])
+        t.first_pulled = row.get("first_pulled") or ""
+        if found:
+            t.status, t.path = "already downloaded", found
+            used.add(found)
+            if not t.first_pulled:  # index written before first_pulled existed
+                t.first_pulled = date.fromtimestamp(found.stat().st_mtime).isoformat()
+        else:
+            t.status, t.path = NOT_IN_FOLDER, root / row["file"]
+            used.add(t.path)
+    planned = {t.url for t in plan.tasks}
+    for r in previous:  # files of documents outside this pull's window keep their names
+        if r.get("file") and cls.normalize_url(r.get("source_url", "")) not in planned:
+            used.add(root / r["file"])
+
+    today = date.today().isoformat()
+    for i, t in enumerate(todo, 1):
         stem = root / t.category / t.stem
         path = renderer.target_path(t.url, stem)
         n = 2
@@ -397,20 +484,36 @@ def execute(plan: Plan, renderer: Renderer, out_dir: Path, log: Callable[[str], 
             path = renderer.target_path(t.url, stem)
             n += 1
         used.add(path)
-        if path.exists() and path.stat().st_size > 0:
+        if path.exists() and path.stat().st_size > 0:  # in the folder but not in its index.csv
             t.status, t.path = "already downloaded", path
+            t.first_pulled = date.fromtimestamp(path.stat().st_mtime).isoformat()
             continue
-        log(f"  [{i}/{len(plan.tasks)}] {t.category}/{path.name}")
+        log(f"  [{i}/{len(todo)}] {t.category}/{path.name}")
         try:
             client = plan.site_client if t.source != "EDGAR" else None
             t.path = renderer.save(t.url, stem, client)
-            t.status = "ok"
+            t.status, t.first_pulled = "ok", today
         except Exception as e:  # keep going; record the failure in the index
             t.status = f"failed: {e}"
             log(f"    failed: {e}")
-    write_index(plan, root)
+    write_index(plan, root, previous)
+    write_new_documents(plan, root)
     write_not_found(plan, root)
     return root
+
+
+def new_tasks(plan: Plan) -> list[Task]:
+    """Documents downloaded by the last execute()."""
+    return [t for t in plan.tasks if t.status == "ok"]
+
+
+def write_new_documents(plan: Plan, root: Path) -> None:
+    with open(root / "new_documents.csv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(NEW_DOCS_COLUMNS)
+        for t in new_tasks(plan):
+            w.writerow([t.category, str(t.path.relative_to(root)), t.form,
+                        t.filing_date.isoformat() if t.filing_date else "", t.description, t.url])
 
 
 def write_not_found(plan: Plan, root: Path) -> None:
@@ -425,12 +528,15 @@ def write_not_found(plan: Plan, root: Path) -> None:
             w.writerow([m.category, m.document, m.expected_because, m.where_to_look])
 
 
-def write_index(plan: Plan, root: Path) -> None:
+def write_index(plan: Plan, root: Path, previous: list[dict] | None = None) -> None:
+    """Every document in this pull, plus earlier rows for documents this pull did not plan
+    (e.g. filings now older than the lookback), so the index stays a record of the whole folder."""
     root.mkdir(parents=True, exist_ok=True)
+    planned = {t.url for t in plan.tasks}
+    kept = [r for r in previous or [] if cls.normalize_url(r.get("source_url", "")) not in planned]
     with open(root / "index.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["category", "file", "source", "form", "filing_date", "period", "description", "source_url",
-                    "status"])
+        w.writerow(INDEX_COLUMNS)
         for t in plan.tasks:
             w.writerow([
                 t.category,
@@ -442,4 +548,7 @@ def write_index(plan: Plan, root: Path) -> None:
                 t.description,
                 t.url,
                 t.status,
+                t.first_pulled,
             ])
+        for r in kept:
+            w.writerow([r.get(c, "") for c in INDEX_COLUMNS])

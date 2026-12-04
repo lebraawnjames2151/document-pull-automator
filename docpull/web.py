@@ -22,13 +22,14 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .edgar import AmbiguousCompany, Company, EdgarClient, EdgarError, resolve_company
-from .pipeline import DEFAULT_FORMS, execute, plan_documents
+from .pipeline import DEFAULT_FORMS, NOT_IN_FOLDER, FolderError, company_root, execute, new_tasks, plan_documents
 from .render import Renderer
 
 PAGE = Path(__file__).with_name("web_page.html")
 RUN_LOCK = threading.Lock()  # one pull at a time
 JOBS: dict[str, "Job"] = {}
 KEEP_DAYS = 7
+LOCAL_ADDRESSES = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 
 
 @dataclass
@@ -41,6 +42,7 @@ class Job:
     earnings: bool
     user_agent: str
     work_dir: Path
+    folder: Path | None = None  # save into this folder on this computer instead of a zip
     state: str = "queued"  # queued | running | done | error | choose
     log: list[str] = field(default_factory=list)
     error: str = ""
@@ -71,16 +73,31 @@ def run_job(job: Job) -> None:
                     return
                 company = Company(0, job.company)  # not on EDGAR: website only
 
+            root = None
+            if job.folder:
+                try:
+                    root = company_root(job.folder, company)
+                except FolderError as e:
+                    job.state, job.error = "error", str(e)
+                    return
+                job.say(f"Saving into {root}. Documents already there are not downloaded again.")
+
             plan = plan_documents(client, company, job.years, DEFAULT_FORMS, earnings=job.earnings,
                                   debt=job.debt, site=job.site or "auto", log=job.say)
-            job.say(f"Downloading {len(plan.tasks)} documents...")
+            job.say(f"Checking {len(plan.tasks)} documents against what was pulled before...")
             renderer = Renderer(client, "pdf")
-            root = execute(plan, renderer, job.work_dir, log=job.say)
-            archive = shutil.make_archive(str(job.work_dir / root.name), "zip", root_dir=job.work_dir,
-                                          base_dir=root.name)
-            job.zip_path = Path(archive)
+            root = execute(plan, renderer, job.work_dir, log=job.say, root=root)
+            new = new_tasks(plan)
+            if not job.folder:
+                archive = shutil.make_archive(str(job.work_dir / root.name), "zip", root_dir=job.work_dir,
+                                              base_dir=root.name)
+                job.zip_path = Path(archive)
             job.result = {
                 "company": company.folder_name,
+                "saved_to": str(root) if job.folder else "",
+                "new": [[t.category, t.path.name] for t in new],
+                "already": sum(t.status == "already downloaded" for t in plan.tasks),
+                "not_in_folder": sum(t.status == NOT_IN_FOLDER for t in plan.tasks),
                 "counts": sorted(Counter(t.category for t in plan.tasks).items()),
                 "failed": [t.stem for t in plan.tasks if t.status.startswith("failed")],
                 "warnings": plan.warnings,
@@ -167,9 +184,20 @@ def make_handler(out_root: Path, default_ua: str):
                 return self._json({"error": "Years must be between 0.25 and 20."}, 400)
             if "@" not in ua:
                 return self._json({"error": "Enter your name and work email (the SEC requires it)."}, 400)
+            folder = None
+            raw_folder = str(body.get("folder", "")).strip().strip('"').strip()
+            if raw_folder:
+                if self.client_address[0] not in LOCAL_ADDRESSES:
+                    return self._json({"error": "Saving into a folder only works on the computer running "
+                                                "Document Puller. Leave the folder blank to get a zip."}, 400)
+                folder = Path(raw_folder).expanduser()
+                if not folder.is_absolute():
+                    return self._json({"error": "Enter the folder's full path, e.g. C:\\Filings."}, 400)
+                if not folder.is_dir():
+                    return self._json({"error": f"Folder not found: {folder}"}, 400)
             job_id = uuid.uuid4().hex[:12]
             job = Job(job_id, company, site, years, bool(body.get("debt", True)),
-                      bool(body.get("earnings", True)), ua, out_root / job_id)
+                      bool(body.get("earnings", True)), ua, out_root / job_id, folder)
             JOBS[job_id] = job
             if RUN_LOCK.locked():
                 job.say("Another pull is running. This one will start when it finishes.")

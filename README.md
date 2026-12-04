@@ -11,7 +11,8 @@ Pulls a company's public SEC documents into one organized folder:
 | `Indentures/` | Base and supplemental indentures, officer's certificates setting note terms | See below |
 | `Credit Agreements/` | Credit and loan agreements, amendments, intercreditor and collateral agreements | See below |
 | `Transcripts/`, `Presentations/` | Earnings call and conference transcripts, investor presentations | Company website (see below) |
-| `index.csv` | Every document with source (EDGAR or company website), form, dates, description, URL and download status | |
+| `index.csv` | Every document with source (EDGAR or company website), form, dates, description, URL, download status and the date it was first pulled | |
+| `new_documents.csv` | Documents the latest pull added to the folder | |
 | `not_found.csv` | Debt documents the company lists as material contracts that were not found anywhere | 40-F filers only |
 
 Files are saved as PDF (default) or as the original HTML.
@@ -87,6 +88,7 @@ This opens a page in your browser with a form: company, optional investor websit
 
 - If `SEC_USER_AGENT` is not set, the page asks for your name and work email once and remembers it in the browser.
 - If a name matches several companies, the page shows them as buttons to pick from.
+- **Save into folder** (optional): the full path of a folder on your computer, e.g. `C:\Filings`. Documents go straight into it and only new ones are downloaded (see "Repeat pulls" below). The page remembers the folder. Leave it blank to get a zip of everything instead. It only works when the page runs on your own computer, not with `--host 0.0.0.0` from another machine.
 - One pull runs at a time. A second request waits for the first to finish.
 - Pulls are kept in `output/web/` for 7 days, then deleted the next time the page is started.
 - By default only the computer running it can open the page. `docpull-web --host 0.0.0.0` lets others on the network use it at `http://<computer-name>:8765/`. There is no login, so only do this on a trusted internal network, and check with IT first.
@@ -109,7 +111,16 @@ Other inputs and options:
 - `--forms 10-K,10-Q` limits periodic forms.
 - `--no-earnings` and `--no-debt` skip those categories.
 
-Re-running is safe. Files that already exist are skipped, so a re-run only fetches new filings.
+## Repeat pulls: only new documents
+
+Pull again into the same folder (web page: same **Save into folder**; command line: same `--out`) and only documents not pulled before are downloaded.
+
+- **How it knows.** Each document's source URL is recorded in the company folder's `index.csv`. A later pull skips every URL already there.
+- **Which folder.** Give either the folder that holds your company folders (e.g. `C:\Filings`, which then gets `C:\Filings\CVNA - CARVANA CO`) or a company folder itself, such as one unzipped from an earlier pull. A folder holding another company's documents is refused.
+- **Moved or renamed files.** A file moved to another subfolder is found by name. A file that was renamed or deleted is not downloaded again either. It is marked `pulled before, not in folder` in `index.csv`. To get it back, delete its row from `index.csv` and pull again.
+- **Failed downloads** are retried on the next pull.
+- **What is new.** The results page and console list the new files. `new_documents.csv` lists them too and is replaced on each pull. `index.csv` has a `first_pulled` date for every document.
+- **Older documents stay listed.** Rows for documents now outside the lookback window are kept in `index.csv`.
 
 ## Known limitations
 
